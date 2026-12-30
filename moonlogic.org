@@ -1,0 +1,2027 @@
+#+TITLE: Moonlogic v0.3.0 — Less typing, more coding
+#+LANGUAGE: ja
+#+PROPERTY: header-args :comments no :padline no :mkdirp yes :noweb no
+#+OPTIONS: toc:2 num:nil
+
+* はじめに
+Moonlogicは、独立したt3-form Readerと、Racketにおける簡潔な語彙を組み合わせた実験的な言語環境である。
+v0.3.0では、v0.2.0の意味論と三つの利用方式を維持しながら、重複するReaderを独立パッケージt3に委譲した。
+本Orgファイルを実装、テスト、例、README、Scribbleマニュアル、仕様書の原本とする。
+ライセンスはMIT。本リポジトリのLICENSEと検証記録VALIDATION.mdは別ファイルとして管理する。
+
+** 生成と検証
+Emacs Org Babelでtangleすると各ソースがそのディレクトリに書き出される。
+生成ファイルもリポジトリに含めるため、通常の利用・インストールにEmacsは不要。
+
+#+begin_src sh :tangle no
+emacs --batch -Q --eval "(require 'org)" --eval "(require 'ob-tangle)" --eval '(org-babel-tangle-file "moonlogic.org")'
+raco test -p moonlogic
+#+end_src
+
+独立t3パッケージは [[https://github.com/h-shigeta/t3][GitHub]] にある。
+
+* パッケージ設定
+
+** info.rkt
+#+begin_src racket :tangle info.rkt
+#lang info
+
+(define collection "moonlogic")
+;; Racket package versions omit trailing zero components. Release tag: v0.3.0.
+(define version "0.3")
+(define pkg-desc "t3-form reader and optional Moonlogic vocabulary for Racket")
+(define deps '("base" ("t3" #:version "0.9.3")))
+(define license 'MIT)
+(define build-deps '("rackunit-lib" "scribble-lib" "racket-doc"))
+
+(define scribblings '(("scribblings/moonlogic.scrbl" (multi-page))))
+#+end_src
+
+* 公開モジュール
+
+** main.rkt
+#+begin_src racket :tangle main.rkt
+#lang racket
+
+;; Module language for #lang moonlogic.
+;; Racket's built-in numeric `=` is replaced with Moonlogic's infix `=`.
+;; The vocabulary core remains a separate ordinary Racket module.
+
+(require (except-in "private/vocabulary-core.rkt" =)
+         (rename-in (only-in "private/vocabulary-core.rkt" =)
+                    [= moonlogic:infix=]))
+
+(provide (except-out (all-from-out racket) =)
+         fn var f. ? @ ! dict make-table pr prn
+         (rename-out [moonlogic:infix= =]))
+#+end_src
+
+** vocabulary.rkt
+#+begin_src racket :tangle vocabulary.rkt
+#lang racket/base
+
+;; Collision-safe vocabulary for ordinary #lang racket programs.
+;; `=` is already provided by #lang racket, so the Moonlogic infix
+;; syntax is exported as `infix=` instead. All other names are unchanged.
+;; `var` and `!` still use the original infix implementation internally.
+
+(require (except-in "private/vocabulary-core.rkt" =)
+         (rename-in (only-in "private/vocabulary-core.rkt" =)
+                    [= infix=]))
+
+(provide fn var f. ? @ ! dict make-table pr prn infix=)
+#+end_src
+
+** vocabulary/full.rkt
+#+begin_src racket :tangle vocabulary/full.rkt
+#lang racket/base
+
+;; The complete vocabulary with its original identifier names,
+;; including `=`. Import it selectively in a #lang racket module,
+;; because #lang racket already supplies its own numeric `=`.
+
+(require (except-in "../private/vocabulary-core.rkt" =)
+         (rename-in (only-in "../private/vocabulary-core.rkt" =)
+                    [= moonlogic:infix=]))
+
+(provide fn var f. ? @ ! dict make-table pr prn
+         (rename-out [moonlogic:infix= =]))
+#+end_src
+
+* 言語Readerとt3へのアダプター
+
+** lang/reader.rkt
+#+begin_src racket :tangle lang/reader.rkt
+#lang s-exp syntax/module-reader
+
+moonlogic
+
+#:read read-body
+#:read-syntax read-syntax-body
+#:whole-body-readers? #t
+
+(require "../private/t3-reader.rkt")
+
+(define (read-body in)
+  (read-t3-forms in))
+
+(define (read-syntax-body source in)
+  (read-t3-syntax-forms in #:source source))
+#+end_src
+
+** syntax-only/lang/reader.rkt
+#+begin_src racket :tangle syntax-only/lang/reader.rkt
+#lang s-exp syntax/module-reader
+
+racket
+
+#:read read-body
+#:read-syntax read-syntax-body
+#:whole-body-readers? #t
+
+(require "../../private/t3-reader.rkt")
+
+(define (read-body in)
+  (read-t3-forms in))
+
+(define (read-syntax-body source in)
+  (read-t3-syntax-forms in #:source source))
+#+end_src
+
+** private/t3-reader.rkt
+#+begin_src racket :tangle private/t3-reader.rkt
+#lang racket/base
+
+;; Internal compatibility adapter: syntax and diagnostics are provided by t3.
+(require (rename-in (only-in t3 read-t3 read-t3-syntax)
+                    [read-t3 upstream-read-t3]
+                    [read-t3-syntax upstream-read-t3-syntax]))
+
+(provide read-t3
+         read-t3-forms
+         read-t3-syntax-forms)
+
+;; All entry points return a list of top-level forms, without implicit begin.
+(define (read-t3-forms [in (current-input-port)])
+  (upstream-read-t3 in))
+
+(define read-t3 read-t3-forms)
+
+(define (read-t3-syntax-forms [in (current-input-port)]
+                             #:source [source (object-name in)])
+  (upstream-read-t3-syntax in #:source source))
+#+end_src
+
+* 語彙の実装
+
+** private/vocabulary-core.rkt
+#+begin_src racket :tangle private/vocabulary-core.rkt
+#lang racket
+
+;; Moonlogic vocabulary
+;; Design: less typing, more coding.
+;;
+;; Syntax:
+;;   (fn (name args ...) body ...)
+;;   (var name <- racket-expression)
+;;   (var name = infix-expression)
+;;   (var name1 name2 <- multiple-values-expression)
+;;   (f. args ... -> body ...)
+;;   (f. args ... = infix-expression)
+;;   (= arithmetic-infix-expression)
+;;   (? logical-infix-expression)
+;;   (@ collection key ...)
+;;   (! variable = infix-expression)
+;;   (! (@ variable key ...) += infix-expression)
+;;   (dict [key value] ...) / (dict #:mutable [key value] ...)
+;;   (make-table [columns ...] [values ...] ...)
+;;
+;; Keys are symbolic/numeric literals by default:
+;;   (@ data name)            -> (hash-ref data 'name)
+;;   (@ data ,key-name)       -> (hash-ref data key-name)
+;;   (@ data user ,key-name)  -> nested access
+;;
+;; Neither Japanese syntax nor `:` as an alias for `define` is provided.
+
+(require racket/list
+         racket/vector
+         (for-syntax racket/base
+                     racket/list
+                     syntax/parse))
+
+(provide fn var f. = ? @ ! dict make-table pr prn)
+
+;; -----------------------------------------------------------------------------
+;; Compile-time helpers: infix parsing and symbolic/dynamic keys
+;; -----------------------------------------------------------------------------
+
+(begin-for-syntax
+  (define (symbol-token? token sym)
+    (and (identifier? token) (eq? (syntax-e token) sym)))
+
+  (define (any-symbol-token? token syms)
+    (and (identifier? token) (memq (syntax-e token) syms)))
+
+  (define arithmetic-operators '(+ - * / mod))
+  (define comparison-operators '(== != < <= > >=))
+
+  ;; Return the position of the rightmost binary operator at this precedence.
+  ;; Choosing the rightmost split makes operators of equal precedence left-associative.
+  ;; A leading + or -, or one following another operator, is unary instead.
+  (define (rightmost-operator terms operators [allow-unary? #f])
+    (define n (length terms))
+    (for/fold ([found #f]) ([token (in-list terms)] [i (in-naturals)])
+      (if (and (> i 0)
+               (< i (sub1 n))
+               (any-symbol-token? token operators)
+               (or (not allow-unary?)
+                   (not (and (any-symbol-token? token '(+ -))
+                             (any-symbol-token? (list-ref terms (sub1 i))
+                                                arithmetic-operators)))))
+          i
+          found)))
+
+  (define (split-at-operator terms pos)
+    (values (take terms pos)
+            (list-ref terms pos)
+            (drop terms (add1 pos))))
+
+  (define (infix-arithmetic? terms)
+    (or (rightmost-operator terms '(+ -) #t)
+        (rightmost-operator terms '(* / mod) #t)
+        (and (pair? terms) (any-symbol-token? (car terms) '(+ -))
+             (pair? (cdr terms)))))
+
+  (define (arithmetic-atom token)
+    (define inner (syntax->list token))
+    (cond
+      ;; Preserve the old escape hatch: (= (% procedure arg ...))
+      [(and inner (pair? inner) (symbol-token? (car inner) '%))
+       (when (null? (cdr inner))
+         (raise-syntax-error '= "expected a Racket application after %" token))
+       #`(#,@(cdr inner))]
+      ;; Parenthesized infix group: (= (1 + 2) * 3)
+      [(and inner (infix-arithmetic? inner)
+            (not (any-symbol-token? (car inner) '(= ? @ !))))
+       (parse-arithmetic inner token)]
+      [else token]))
+
+  (define (parse-arithmetic terms context)
+    (when (null? terms)
+      (raise-syntax-error '= "expected an arithmetic expression" context))
+    (let ([low (rightmost-operator terms '(+ -) #t)]
+          [high (rightmost-operator terms '(* / mod) #t)])
+      (cond
+        [low
+         (let-values ([(lhs op rhs) (split-at-operator terms low)])
+           (define left (parse-arithmetic lhs context))
+           (define right (parse-arithmetic rhs context))
+           (case (syntax-e op)
+             [(+) #`(+ #,left #,right)]
+             [(-) #`(- #,left #,right)]))]
+        [high
+         (let-values ([(lhs op rhs) (split-at-operator terms high)])
+           (define left (parse-arithmetic lhs context))
+           (define right (parse-arithmetic rhs context))
+           (case (syntax-e op)
+             [(*) #`(* #,left #,right)]
+             [(/) #`(/ #,left #,right)]
+             [(mod) #`(modulo #,left #,right)]))]
+        [(and (pair? (cdr terms)) (symbol-token? (car terms) '-))
+         #`(- #,(parse-arithmetic (cdr terms) context))]
+        [(and (pair? (cdr terms)) (symbol-token? (car terms) '+))
+         #`(+ #,(parse-arithmetic (cdr terms) context))]
+        [(null? (cdr terms)) (arithmetic-atom (car terms))]
+        [else
+         (raise-syntax-error '= "expected infix arithmetic (or a single Racket expression)" context)])))
+
+  (define (infix-condition? terms)
+    (or (rightmost-operator terms '(or))
+        (rightmost-operator terms '(and))
+        (rightmost-operator terms comparison-operators)
+        (and (pair? terms)
+             (any-symbol-token? (car terms)
+                                '(not ∀ ∃ for-all for-some)))))
+
+  (define (condition-atom token)
+    (define inner (syntax->list token))
+    (if (and inner (pair? inner) (infix-condition? inner)
+             (not (any-symbol-token? (car inner) '(? = @ !))))
+        #`(? #,@inner)
+        token))
+
+  (define (parse-condition terms context)
+    (when (null? terms)
+      (raise-syntax-error '? "expected a logical expression" context))
+    (let ([or-pos (rightmost-operator terms '(or))]
+          [and-pos (rightmost-operator terms '(and))]
+          [compare-pos (rightmost-operator terms comparison-operators)])
+      (cond
+        [or-pos
+         (let-values ([(lhs op rhs) (split-at-operator terms or-pos)])
+           #`(or #,(parse-condition lhs context) #,(parse-condition rhs context)))]
+        [and-pos
+         (let-values ([(lhs op rhs) (split-at-operator terms and-pos)])
+           #`(and #,(parse-condition lhs context) #,(parse-condition rhs context)))]
+        [(and (pair? (cdr terms)) (symbol-token? (car terms) 'not))
+         #`(not #,(parse-condition (cdr terms) context))]
+        [compare-pos
+         (let-values ([(lhs op rhs) (split-at-operator terms compare-pos)])
+           (define left (parse-arithmetic lhs context))
+           (define right (parse-arithmetic rhs context))
+           (case (syntax-e op)
+             [(==) #`(equal? #,left #,right)]
+             [(!=) #`(not (equal? #,left #,right))]
+             [(<)  #`(< #,left #,right)]
+             [(<=) #`(<= #,left #,right)]
+             [(>)  #`(> #,left #,right)]
+             [(>=) #`(>= #,left #,right)]))]
+        [(null? (cdr terms)) (condition-atom (car terms))]
+        [else
+         (raise-syntax-error '? "expected an infix condition (or a single Racket expression)" context)])))
+
+  ;; Bare keys are quoted literals; ,expr (read as (unquote expr)) is dynamic.
+  ;; An explicitly quoted key, such as 'name, is already an expression.
+  (define (key-expression key)
+    (syntax-parse key
+      #:datum-literals (unquote quote)
+      [(unquote expression:expr) #'expression]
+      [(quote datum) key]
+      [_ #`(quote #,key)]))
+
+  (define (expand-reference container keys)
+    (for/fold ([value container]) ([key (in-list keys)])
+      #`(generic-ref #,value #,(key-expression key))))
+
+  (define (expand-update target updater whole)
+    (syntax-parse target
+      #:datum-literals (@)
+      [(@ root:id key ...+)
+       (let ([keys (map key-expression (syntax->list #'(key ...)))])
+         #`(set! root
+             (recursive-update root (list #,@keys) #,updater)))]
+      [root:id
+       #`(set! root (#,updater root))]
+      [_ (raise-syntax-error '! "expected a variable or (@ variable key ...)" whole target)])))
+
+;; -----------------------------------------------------------------------------
+;; Definitions and concise anonymous functions
+;; -----------------------------------------------------------------------------
+
+(define-syntax (fn stx)
+  (syntax-parse stx
+    [(_ (name:id . formals) body:expr ...+)
+     #'(define (name . formals) body ...)]))
+
+(define-syntax (var stx)
+  (syntax-parse stx
+    #:datum-literals (<- =)
+    [(_ name:id = term ...+)
+     #'(define name (= term ...))]
+    [(_ name:id <- value:expr)
+     #'(define name value)]
+    [(_ first:id second:id rest:id ... <- producer:expr)
+     #'(define-values (first second rest ...) producer)]))
+
+(define-syntax (f. stx)
+  (syntax-parse stx
+    #:datum-literals (-> =)
+    [(_ arg:id ... -> body:expr ...+)
+     #'(lambda (arg ...) body ...)]
+    [(_ arg:id ... = term ...+)
+     #'(lambda (arg ...) (= term ...))]))
+
+;; -----------------------------------------------------------------------------
+;; Arithmetic / logical expressions
+;; -----------------------------------------------------------------------------
+
+(define-syntax (= stx)
+  (syntax-parse stx
+    [(_ term ...+)
+     (parse-arithmetic (syntax->list #'(term ...)) stx)]))
+
+(define-syntax (? stx)
+  (syntax-parse stx
+    #:datum-literals (∀ ∃ ∈ for-all for-some in)
+    [(_ ∀ element:id ∈ collection:expr (predicate ...+))
+     #'(andmap (lambda (element) (? predicate ...)) collection)]
+    [(_ ∃ element:id ∈ collection:expr (predicate ...+))
+     #'(ormap (lambda (element) (? predicate ...)) collection)]
+    [(_ for-all element:id in collection:expr (predicate ...+))
+     #'(andmap (lambda (element) (? predicate ...)) collection)]
+    [(_ for-some element:id in collection:expr (predicate ...+))
+     #'(ormap (lambda (element) (? predicate ...)) collection)]
+    [(_ term ...+)
+     (parse-condition (syntax->list #'(term ...)) stx)]))
+
+;; -----------------------------------------------------------------------------
+;; Collections: immutable by default; #:mutable enables mutable row/dict hashes
+;; -----------------------------------------------------------------------------
+
+(define-syntax (dict stx)
+  (syntax-parse stx
+    [(_ #:mutable [key value:expr] ...)
+     (with-syntax ([(key-expr ...)
+                    (map key-expression (syntax->list #'(key ...)))])
+       #'(make-hash (list (cons key-expr value) ...)))]
+    [(_ [key value:expr] ...)
+     (with-syntax ([(key-expr ...)
+                    (map key-expression (syntax->list #'(key ...)))])
+       #'(make-immutable-hash (list (cons key-expr value) ...)))]))
+
+(define (make-table-row columns values mutable?)
+  (unless (equal? (length columns) (length values))
+    (raise-arguments-error
+     'make-table
+     "column count does not match row width"
+     "columns" columns
+     "values" values))
+  (let ([pairs (map cons columns values)])
+    (if mutable? (make-hash pairs) (make-immutable-hash pairs))))
+
+(define-syntax (make-table stx)
+  (syntax-parse stx
+    [(_ #:mutable [column:id ...] [value:expr ...] ...)
+     #'(list (make-table-row '(column ...) (list value ...) #t) ...)]
+    [(_ [column:id ...] [value:expr ...] ...)
+     #'(list (make-table-row '(column ...) (list value ...) #f) ...)]))
+
+(define (generic-ref container key)
+  (cond
+    [(list? container) (list-ref container key)]
+    [(vector? container) (vector-ref container key)]
+    [(hash? container) (hash-ref container key)]
+    [(procedure? container) (container key)]
+    [else (raise-argument-error 'generic-ref
+                                "(or/c list? vector? hash? procedure?)"
+                                container)]))
+
+;; Functional (copy-on-write) setter. Even mutable hashes/vectors are copied so
+;; that ! has the same semantics regardless of the container's mutable status.
+(define (generic-set container key value)
+  (cond
+    [(list? container) (list-set container key value)]
+    [(vector? container)
+     (let ([new-vector (vector-copy container)])
+       (vector-set! new-vector key value)
+       (if (immutable? container)
+           (vector->immutable-vector new-vector)
+           new-vector))]
+    [(hash? container)
+     (if (immutable? container)
+         (hash-set container key value)
+         (let ([new-hash (hash-copy container)])
+           (hash-set! new-hash key value)
+           new-hash))]
+    [else (raise-argument-error 'generic-set
+                                "(or/c list? vector? hash?)"
+                                container)]))
+
+(define (recursive-update container keys transform)
+  (if (null? keys)
+      (transform container)
+      (let* ([key (car keys)]
+             [item (generic-ref container key)]
+             [new-item (recursive-update item (cdr keys) transform)])
+        (generic-set container key new-item))))
+
+(define-syntax (@ stx)
+  (syntax-parse stx
+    [(_ container:expr key ...+)
+     (expand-reference #'container (syntax->list #'(key ...)))]))
+
+(define-syntax (! stx)
+  (syntax-parse stx
+    #:datum-literals (= <- ← += -= *= /=)
+    [(_ target = term ...+)
+     (expand-update #'target #'(lambda (old) (= term ...)) stx)]
+    [(_ target += term ...+)
+     (expand-update #'target #'(lambda (old) (+ old (= term ...))) stx)]
+    [(_ target -= term ...+)
+     (expand-update #'target #'(lambda (old) (- old (= term ...))) stx)]
+    [(_ target *= term ...+)
+     (expand-update #'target #'(lambda (old) (* old (= term ...))) stx)]
+    [(_ target /= term ...+)
+     (expand-update #'target #'(lambda (old) (/ old (= term ...))) stx)]
+    [(_ target <- value:expr)
+     (expand-update #'target #'(lambda (old) value) stx)]
+    [(_ target ← value:expr)
+     (expand-update #'target #'(lambda (old) value) stx)]
+    [(_ target value:expr)
+     (expand-update #'target #'(lambda (old) value) stx)]))
+
+;; -----------------------------------------------------------------------------
+;; Small Arc-style printing helpers
+;; -----------------------------------------------------------------------------
+
+(define (pr . values)
+  (for ([value (in-list values)]) (display value))
+  (void))
+
+(define (prn . values)
+  (apply pr values)
+  (newline)
+  (void))
+
+;; -----------------------------------------------------------------------------
+;; Run `raco test vocabulary.rkt` for a smoke test.
+;; -----------------------------------------------------------------------------
+
+(module+ test
+  (require rackunit)
+
+  (check-equal? (= 10 + 20 * 3) 70)
+  (check-equal? (= 10 - 3 - 2) 5)
+  (check-equal? (= 20 * 6 mod 4) 0)
+  (check-equal? (= 10 / 2 / 5) 1)
+  (check-equal? (= (10 + 2) * 3) 36)
+  (check-equal? (= - 2 * 3) -6)
+  (check-true (? 1 + 2 * 3 == 7 and 4 > 2))
+  (check-true (? not 1 > 2))
+  (check-true (? ∀ x ∈ '(2 4 6) (x mod 2 == 0)))
+  (check-true (? ∃ x ∈ '(1 3 4) (x > 3)))
+
+  (fn (add x y) (= x + y))
+  (check-equal? (add 5 6) 11)
+  (var name <- "hoge")
+  (check-equal? name "hoge")
+  (var a = 4 + 5 * 2)
+  (check-equal? a 14)
+  (var x y <- (values 10 20))
+  (check-equal? (list x y) '(10 20))
+  (check-equal? (map (f. x y = x + y) '(1 2 3) '(4 5 6)) '(5 7 9))
+
+  (var user <- (dict [name "Alice"] [score 10]))
+  (check-true (immutable? user))
+  (check-equal? (@ user name) "Alice")
+  (var key-name <- 'score)
+  (check-equal? (@ user ,key-name) 10)
+  (! (@ user score) += 5)
+  (check-equal? (@ user score) 15)
+  (check-true (immutable? user))
+
+  (var original <- (dict #:mutable [score 3]))
+  (var changed <- original)
+  (! (@ changed score) += 7)
+  (check-equal? (@ original score) 3) ; no alias mutation
+  (check-equal? (@ changed score) 10)
+
+  (var nested <- (dict [user (dict [score 10])]))
+  (! (@ nested user score) *= 2)
+  (check-equal? (@ nested user score) 20)
+
+  (var tbl <- (make-table [id name] [1 "Alice"] [2 "Bob"]))
+  (check-equal? (@ tbl 0 name) "Alice")
+  (! (@ tbl 1 name) <- "Carol")
+  (check-equal? (@ tbl 1 name) "Carol")
+  (check-true (immutable? (@ tbl 1)))
+  (var mtbl <- (make-table #:mutable [id score] [1 9]))
+  (check-false (immutable? (@ mtbl 0)))
+  (check-exn exn:fail? (lambda () (make-table [a b] [1]))))
+#+end_src
+
+* 実行例
+
+** examples/racket-with-vocabulary.rkt
+#+begin_src racket :tangle examples/racket-with-vocabulary.rkt
+#lang racket
+(require moonlogic/vocabulary)
+
+;; The normal numeric `=` is preserved in #lang racket.
+(fn (square x) (infix= x * x))
+(var squares <- (map square '(1 2 3 4 5)))
+
+(module+ main
+  (prn squares)
+  (prn (= 4 4)))
+#+end_src
+
+** examples/syntax-only.rkt
+#+begin_src racket :tangle examples/syntax-only.rkt
+#lang moonlogic/syntax-only
+
+;; t3-form syntax with standard Racket identifiers, including numeric `=`.
+define (square x)
+	* x x
+
+module+ main
+	displayln (map square '(1 2 3 4 5))
+	displayln (= (square 3) 9)
+#+end_src
+
+** examples/with-vocabulary.rkt
+#+begin_src racket :tangle examples/with-vocabulary.rkt
+#lang moonlogic
+
+;; Indentation below uses literal TAB characters.
+fn (square x)
+	= x * x
+
+var values <- '(1 2 3 4 5)
+var result <- (map square values)
+
+module+ main
+	prn result
+	prn (map (f. x = x + 10) values)
+#+end_src
+
+* テスト
+
+** tests/full-vocabulary-test.rkt
+#+begin_src racket :tangle tests/full-vocabulary-test.rkt
+#lang racket
+
+(require rackunit
+         (rename-in (only-in moonlogic/vocabulary/full =) [= ml:=]))
+
+;; This offers the original infix macro under a nonconflicting name.
+(check-true (= 10 10))
+(check-equal? (ml:= 2 + 3 * 4) 14)
+#+end_src
+
+** tests/lang-default-test.rkt
+#+begin_src racket :tangle tests/lang-default-test.rkt
+#lang moonlogic
+
+require rackunit
+
+;; `=` refers to Moonlogic's arithmetic macro.
+fn (square x)
+	= x * x
+
+check-equal? (square 6) 36
+var value = 2 + 3 * 4
+check-equal? value 14
+check-equal? (map (f. x y = x + y) '(1 2) '(3 4)) '(4 6)
+check-true (? 1 + 2 * 3 == 7 and 3 > 2)
+
+var person <- (dict [name "Alice"] [score 10])
+check-equal? (@ person name) "Alice"
+! (@ person score) += 5
+check-equal? (@ person score) 15
+#+end_src
+
+** tests/racket-vocabulary-test.rkt
+#+begin_src racket :tangle tests/racket-vocabulary-test.rkt
+#lang racket
+
+(require rackunit moonlogic/vocabulary)
+
+;; Racket's original `=` is still numeric equality.
+(check-true (= 2 2))
+(check-equal? (infix= 10 + 20 * 3) 70)
+(fn (add a b) (infix= a + b))
+(check-equal? (add 4 7) 11)
+(var value = 10 + 3 * 2)
+(check-equal? value 16)
+(check-equal? (map (f. x = x + 1) '(2 3 4)) '(3 4 5))
+#+end_src
+
+** tests/reader-test.rkt
+#+begin_src racket :tangle tests/reader-test.rkt
+#lang racket/base
+
+(require rackunit
+         "../private/t3-reader.rkt"
+         (prefix-in t3: t3))
+
+(define (parse text)
+  (read-t3-forms (open-input-string text)))
+
+(define (fails-with code text)
+  (check-exn
+   (lambda (e)
+     (and (exn:fail:read? e)
+          (t3:exn:fail:t3? e)
+          (eq? (t3:exn:fail:t3-code e) (string->symbol code))))
+   (lambda () (parse text))))
+
+;; Basic forms and forest output.
+(check-equal? (parse "foo a\n\tbar b\n\tbaz c\n")
+              '((foo a (bar b) (baz c))))
+(check-equal? (parse "define x 10\n+ x 1\n")
+              '((define x 10) (+ x 1)))
+(check-equal? (parse "; comment\n\nfoo\n\n\tbar\n")
+              '((foo (bar))))
+(check-equal? (parse "\n ; ignored comment\nfoo\n")
+              '((foo)))
+(check-equal? (parse "") '())
+
+;; Nested indentation with missing intermediate depths.
+(check-equal? (parse "a\n\tb\n\t\t\tc\n")
+              '((a (b ((c))))))
+(check-equal? (parse "foo\n\t\t\tbar\n\t\t. x\n")
+              '((foo (((bar)) x))))
+
+;; Dot line uses the *parent* at depth-1, not the preceding form.
+(check-equal? (parse "foo a b\n\t. c\n")
+              '((foo a b c)))
+(check-equal? (parse "foo a\n\tbar b\n\t. c\n\tbaz d\n\t. e\n")
+              '((foo a (bar b) c (baz d) e)))
+(check-equal? (parse "foo a\n\tbar b\n\t\t. c\n\t\t. d\n\t. e\n")
+              '((foo a (bar b c d) e)))
+(check-equal? (parse "foo\n\tbar\n\t. x\n\t\tbaz\n")
+              '((foo (bar) x ((baz)))))
+
+;; Atomic datums can appear in a list, but not as top-level forms.
+(check-equal? (parse "foo\n\t. 42 #f \"hello\" 'x ()\n")
+              '((foo 42 #f "hello" (quote x) ())))
+(check-equal? (parse "foo \"a\tb\" |a\tb| ;\tcomment\n")
+              (list (list 'foo "a\tb" (string->symbol "a\tb"))))
+(check-equal? (parse "foo 1 #|\tcomment\t|# 2\n")
+              '((foo 1 2)))
+
+;; Syntactic errors E001–E006.
+(fails-with "E001" "\tfoo\n")
+(fails-with "E002" "  foo\n")
+(fails-with "E002" "\t foo\n")
+(fails-with "E003" "foo\n\t. ; comment only\n")
+(fails-with "E003" "foo\n\t.\n")
+(fails-with "E004" ". a\n")
+(fails-with "E004" "\t. a\n")
+(fails-with "E004" "foo\n. b\n")
+(fails-with "E005" "foo \"unfinished\n")
+(fails-with "E005" "foo (unclosed\n")
+(fails-with "E006" "foo\tbar\n")
+(fails-with "E006" "foo \t bar\n")
+
+;; Syntax objects must be returned by the reader for #lang integration.
+(define syntax-forms
+  (read-t3-syntax-forms (open-input-string "foo\n\tbar 1\n")
+                        #:source 'sample.t3))
+(check-equal? (map syntax->datum syntax-forms) '((foo (bar 1))))
+(check-true (syntax? (car syntax-forms)))
+(check-equal? (syntax-line (car syntax-forms)) 1)
+(check-equal? (syntax-source (car syntax-forms)) 'sample.t3)
+
+;; Both historical adapter names use the public t3 datum reader.
+(define integration-source "foo 日本語\n\tbar 42\n\t. baz\n")
+(define expected-datums (t3:read-t3 (open-input-string integration-source)))
+(check-equal? (read-t3 (open-input-string integration-source)) expected-datums)
+(check-equal? (parse integration-source) expected-datums)
+(check-equal? (parameterize ([current-input-port (open-input-string integration-source)])
+                (read-t3))
+              expected-datums)
+
+;; No reconstructed syntax loses positions; compare the public t3 reader's
+;; complete source locations, including child wrappers and atomic datums.
+(define (syntax-locations stx)
+  (cons (list (syntax-source stx)
+              (syntax-line stx)
+              (syntax-column stx)
+              (syntax-position stx)
+              (syntax-span stx))
+        (let ([children (syntax->list stx)])
+          (if children (map syntax-locations children) '()))))
+(define adapter-syntax
+  (read-t3-syntax-forms (open-input-string integration-source)
+                        #:source 'integration.t3))
+(define upstream-syntax
+  (t3:read-t3-syntax (open-input-string integration-source)
+                    #:source 'integration.t3))
+(check-equal? (map syntax->datum adapter-syntax) (map syntax->datum upstream-syntax))
+(check-equal? (map syntax-locations adapter-syntax)
+              (map syntax-locations upstream-syntax))
+(define child (cadr (cdr (syntax->list (car adapter-syntax)))))
+(check-equal? (syntax-line child) 2)
+(check-equal? (syntax-column child) 8)
+(check-equal? (syntax-source child) 'integration.t3)
+
+;; Diagnostics keep the source and position instead of reformatting the error.
+(check-exn
+ (lambda (e)
+   (and (t3:exn:fail:t3? e)
+        (eq? (t3:exn:fail:t3-code e) 'E006)
+        (let ([loc (car (exn:fail:read-srclocs e))])
+          (and (eq? (srcloc-source loc) 'error.t3)
+               (= (srcloc-line loc) 2)))))
+ (lambda ()
+   (read-t3-syntax-forms (open-input-string "foo\n\tbar\tbaz\n")
+                         #:source 'error.t3)))
+
+(displayln "t3-form reader tests passed")
+#+end_src
+
+** tests/syntax-only-test.rkt
+#+begin_src racket :tangle tests/syntax-only-test.rkt
+#lang moonlogic/syntax-only
+
+require rackunit
+
+define (square x)
+	* x x
+
+check-equal? (square 6) 36
+check-true (= 2 2)
+check-equal? (map add1 '(1 2 3)) '(2 3 4)
+#+end_src
+
+* 公開用READMEと変更履歴
+
+** README.md
+#+begin_src markdown :tangle README.md
+# Moonlogic 0.3.0
+
+[日本語](README.ja.md) · [Development specification (Japanese)](moonlogic-spec-v0.3.0.md)
+
+,**Less typing, more coding.**
+
+Moonlogic is a small Racket language extension combining the
+[TAB-indented t3-form syntax](https://github.com/h-shigeta/t3) with
+optional concise macros and functions. It uses Racket's existing
+evaluation, module and macro systems rather than a separate runtime.
+
+## Install
+
+Until both packages are listed in the Racket package catalog, install
+the dependency first, then Moonlogic:
+
+```sh
+raco pkg install --auto https://github.com/h-shigeta/t3.git
+raco pkg install --auto https://github.com/h-shigeta/moonlogic.git
+```
+
+If `t3` is already installed, only the second command is needed.
+For a checked-out copy of Moonlogic, use
+`raco pkg install --auto --name moonlogic --copy .` instead of the second
+command. Moonlogic 0.3.0 targets t3 0.9.3 or a compatible later version. Racket package metadata uses the equivalent version `0.3` (Racket does not accept a trailing zero in a third version component).
+
+## Three ways to use Moonlogic
+
+### 1. `#lang moonlogic`: t3 syntax and Moonlogic vocabulary
+
+```text
+#lang moonlogic
+
+fn (square x)
+	= x * x
+
+prn (square 5)
+```
+
+Save as a file and run it with `racket file.rkt`. It prints `25`.
+Indentation must consist of actual TAB characters; spaces do not indent.
+
+### 2. `#lang moonlogic/syntax-only`: t3 syntax, standard Racket bindings
+
+```text
+#lang moonlogic/syntax-only
+
+define (square x)
+	* x x
+
+displayln (square 5)
+```
+
+### 3. Regular Racket with Moonlogic macros
+
+```racket
+#lang racket
+(require moonlogic/vocabulary)
+
+(fn (square x) (infix= x * x))
+(var n = 1 + 2 * 3)
+(prn (square n)) ; 49
+```
+
+This retains Racket's numeric `=`. In the full Moonlogic language,
+`=` names its infix arithmetic macro instead; ordinary Racket programs
+get that macro as `infix=`.
+
+## Vocabulary
+
+| Form | Purpose |
+| --- | --- |
+| `fn`, `var`, `f.` | Function, variable and anonymous function definitions |
+| `=` / `infix=`, `?` | Infix arithmetic and logical conditions, including quantifiers |
+| `@`, `!` | Generic nested collection access and copy-on-write updates |
+| `dict`, `make-table` | Construct dictionaries and tables |
+| `pr`, `prn` | Display values, with or without a trailing newline |
+
+For example, with `#lang moonlogic`:
+
+```text
+var person <- (dict [name "Alice"] [score 10])
+! (@ person score) += 5
+prn (@ person score)
+```
+
+This prints `15`. Updates rebind the root variable to a new
+structure rather than mutating an aliased collection.
+
+## Documentation and development
+
+The English [Scribble manual](scribblings/moonlogic.scrbl) covers the
+syntax, three language modes, vocabulary, examples, limitations and
+public modules. After installation open it using:
+
+```sh
+raco docs moonlogic
+```
+
+The canonical literate source is [moonlogic.org](moonlogic.org).
+Implementation, tests, README files, manual and the development
+specification are maintained there; their generated files are committed
+to the repository so installation does not require Emacs.
+
+```sh
+emacs --batch -Q --eval "(require 'org)" --eval "(require 'ob-tangle)" --eval '(org-babel-tangle-file "moonlogic.org")'
+raco test -p moonlogic
+```
+
+See [CHANGELOG.md](CHANGELOG.md) and [VALIDATION.md](VALIDATION.md).
+The language remains experimental. The independent t3 reader does not
+support multiline datums in version 0.9.3, and no custom REPL or type
+system is included.
+
+## License
+
+[MIT License](LICENSE).
+#+end_src
+
+** README.ja.md
+#+begin_src markdown :tangle README.ja.md
+# Moonlogic 0.3.0
+
+[English README](README.md) · [現行仕様書](moonlogic-spec-v0.3.0.md)
+
+,**Less typing, more coding.**
+
+Moonlogicは、[t3-form](https://github.com/h-shigeta/t3) による
+TABインデント記法と簡潔な追加語彙を組み合わせたRacket用の言語拡張です。
+独自の評価系・型システムを作るのではなく、Racketのモジュール・マクロ機構を利用します。
+
+## インストール
+
+公式パッケージカタログへの登録までは、先にt3をインストールしてください。
+
+```sh
+raco pkg install --auto https://github.com/h-shigeta/t3.git
+raco pkg install --auto https://github.com/h-shigeta/moonlogic.git
+```
+
+既にt3を導入済みなら2行目だけで構いません。ローカルのmoonlogicを導入する場合は、
+2行目の代わりにパッケージのルートで `raco pkg install --auto --name moonlogic --copy .`
+を実行します。Racketのパッケージ版番号は末尾の0を省いた `0.3` です（公開リリース名はv0.3.0）。
+
+## 三つの利用方式
+
+- `#lang moonlogic`：t3記法とMoonlogicの語彙。
+- `#lang moonlogic/syntax-only`：t3記法とRacket標準語彙。
+- 通常の `#lang racket` + `(require moonlogic/vocabulary)`：S式と追加語彙。
+
+```text
+#lang moonlogic
+
+fn (square x)
+	= x * x
+
+prn (square 5)
+```
+
+実際のTAB文字でインデントし、`racket file.rkt` で実行すると `25` が表示されます。
+
+通常のRacketで使う例：
+
+```racket
+#lang racket
+(require moonlogic/vocabulary)
+(fn (square x) (infix= x * x))
+(var n = 1 + 2 * 3)
+(prn (square n)) ; 49
+```
+
+Racketの数値等値判定 `=` を保持するため、通常のRacketでは中置式マクロを
+`infix=` として公開します。
+
+## 語彙とドキュメント
+
+定義（`fn`, `var`, `f.`）、中置演算（`=`, `?`）、
+参照・更新（`@`, `!`）、データ構築（`dict`, `make-table`）、
+出力（`pr`, `prn`）を提供します。
+更新は根となる変数の再束縛とcopy-on-writeによって行います。
+
+インストール後、`raco docs moonlogic` で英語Scribbleマニュアルを参照できます。
+
+## 開発
+
+`moonlogic.org` を原本とし、実装・テスト・README・Scribble・仕様書を一元管理します。
+生成済みファイルはリポジトリに含めるため、利用者がEmacsを用意する必要はありません。
+
+```sh
+emacs --batch -Q --eval "(require 'org)" --eval "(require 'ob-tangle)" --eval '(org-babel-tangle-file "moonlogic.org")'
+raco test -p moonlogic
+```
+
+詳細は [仕様書](moonlogic-spec-v0.3.0.md)、[CHANGELOG](CHANGELOG.md)、
+[検証記録](VALIDATION.md) を参照してください。
+
+## ライセンス
+
+[MIT License](LICENSE)
+#+end_src
+
+** CHANGELOG.md
+#+begin_src markdown :tangle CHANGELOG.md
+# Changelog
+
+## 0.3.0 — 2026-12-30
+
+- Use the independent t3 package (version 0.9.3) as the reader for both
+  Moonlogic languages instead of maintaining a duplicate parser.
+- Retain the three modes and the existing vocabulary.
+- Adopt a literate Org source, complete the English Scribble manual,
+  and provide English and Japanese README files and an updated specification.
+- Distribute under the MIT license.
+
+## 0.2.0 — 2026-11 (experimental prototype)
+
+- Two t3-based `#lang` readers and an importable Racket vocabulary.
+- Infix arithmetic and conditions, generic collection access and
+  copy-on-write updates, definitions, data construction and display.
+- Initial examples and test suite; a preliminary Scribble outline.
+#+end_src
+
+* Scribbleマニュアル
+
+** scribblings/moonlogic.scrbl
+#+begin_src scribble :tangle scribblings/moonlogic.scrbl
+#lang scribble/manual
+@title{Moonlogic 0.3.0}
+@author{h-shigeta}
+@italic{Less typing, more coding.}
+
+@table-of-contents[]
+
+@include-section["introduction.scrbl"]
+@include-section["getting-started.scrbl"]
+@include-section["language-overview.scrbl"]
+@include-section["syntax.scrbl"]
+@include-section["vocabulary.scrbl"]
+@include-section["examples.scrbl"]
+@include-section["design.scrbl"]
+@include-section["reference.scrbl"]
+@include-section["future.scrbl"]
+#+end_src
+
+** scribblings/design.scrbl
+#+begin_src scribble :tangle scribblings/design.scrbl
+#lang scribble/manual
+@title[#:tag "design"]{Implementation and Literate Development}
+
+The two module readers use Racket's @racketmodname[syntax/module-reader]
+and a thin private adapter to call the public t3 reader. The adapter
+keeps the prototype's reader function names for internal compatibility.
+There is no second parser in Moonlogic.
+
+The full language module combines the standard Racket environment and
+Moonlogic's macro/function vocabulary, replacing numeric equality
+only in its own module language. Ordinary Racket callers get a
+conflict-safe vocabulary export, and the full original vocabulary is
+available for explicit selective imports.
+
+Macro expansion is performed by Racket. Operations on collections use
+ordinary Racket values and functions: hashes, lists, vectors, and
+procedures. The root update operation uses @racket[set!] while nested
+data updates rebuild the modified path.
+
+The canonical source is @tt{moonlogic.org}. It contains the code,
+tests, package metadata, README files, Scribble source and development
+specification. Emacs Org Babel tangles these files. The generated
+sources are also distributed, so Emacs is only needed to edit the
+literate source and regenerate its outputs.
+
+@verbatim|{
+emacs --batch -Q --eval "(require 'org)" --eval "(require 'ob-tangle)" --eval '(org-babel-tangle-file "moonlogic.org")'
+raco test -p moonlogic
+}|
+#+end_src
+
+** scribblings/examples.scrbl
+#+begin_src scribble :tangle scribblings/examples.scrbl
+#lang scribble/manual
+@title[#:tag "examples"]{Examples}
+
+@section{A small calculation}
+
+@verbatim|{
+#lang moonlogic
+
+fn (square x)
+⇥= x * x
+
+var xs <- '(1 2 3 4 5)
+prn (map square xs)
+}|
+
+Replace @tt{⇥} with a TAB. This displays
+@tt{(1 4 9 16 25)}.
+
+@section{Working with records}
+
+@verbatim|{
+#lang moonlogic
+
+var users <- (make-table [name score] ["Alice" 10] ["Bob" 20])
+! (@ users 0 score) += 5
+prn (@ users 0 score)
+}|
+
+This displays @tt{15}. The following ordinary Racket example shows why
+a nested update should not alter the original object through an alias.
+
+@racketblock[
+(require moonlogic/vocabulary)
+(var original <- (dict #:mutable [score 3]))
+(var changed <- original)
+(! (|@| changed score) += 7)
+(prn (|@| original score))
+(prn (|@| changed score))
+]
+
+It prints @tt{3} and then @tt{10}.
+#+end_src
+
+** scribblings/future.scrbl
+#+begin_src scribble :tangle scribblings/future.scrbl
+#lang scribble/manual
+@title[#:tag "limits"]{Current Scope and Future Work}
+
+Moonlogic 0.3.0 is an experimental package. The vocabulary does not
+include @tt{const}, an alternative @tt{:} definition keyword, Japanese
+syntax aliases, or a conditional-body @tt{f.} form. Existing bindings
+remain mutable according to ordinary Racket semantics.
+
+Version 0.9.3 of the t3 dependency does not read multiline datums,
+multiline block comments, a top-level atom or a top-level empty list.
+These are reader design questions, not additional Moonlogic syntax.
+
+Possible future additions include a dedicated interactive REPL,
+Expeditor integration, DrRacket-aware editing, and optional libraries
+and macros. None are required to use the current language modes.
+The project is distributed under the MIT license. Source, tests and
+development specification are available in the
+@hyperlink["https://github.com/h-shigeta/moonlogic"]{repository}.
+#+end_src
+
+** scribblings/getting-started.scrbl
+#+begin_src scribble :tangle scribblings/getting-started.scrbl
+#lang scribble/manual
+@title[#:tag "start"]{Getting Started}
+
+Install Racket first. While the packages are not yet registered in the
+package catalog, run the following commands in a terminal:
+
+@verbatim|{
+raco pkg install --auto https://github.com/h-shigeta/t3.git
+raco pkg install --auto https://github.com/h-shigeta/moonlogic.git
+}|
+
+If t3 is already installed, omit the first command. If using a local
+checkout, use @tt{raco pkg install --auto --name moonlogic --copy .}
+from its root instead of the second command. Moonlogic targets t3
+0.9.3 or a compatible later version.
+
+Create @tt{hello.rkt} with the following contents. Here and in other
+surface-syntax examples, the glyph @tt{⇥} indicates one actual TAB;
+replace it with a TAB, not spaces.
+
+@verbatim|{
+#lang moonlogic
+
+fn (square x)
+⇥= x * x
+
+prn (square 5)
+}|
+
+Run @tt{racket hello.rkt}. It prints @tt{25}. The equivalent
+ordinary Racket program uses the importable vocabulary:
+
+@racketblock[
+(require moonlogic/vocabulary)
+(fn (square x) (infix= x * x))
+(prn (square 5))
+]
+
+The package includes examples in @tt{examples/}. Run
+@tt{raco test -p moonlogic} to execute its test suite, and
+@tt{raco docs moonlogic} to browse this manual after installation.
+#+end_src
+
+** scribblings/introduction.scrbl
+#+begin_src scribble :tangle scribblings/introduction.scrbl
+#lang scribble/manual
+@title[#:tag "intro"]{Introduction}
+
+Moonlogic is a small language extension for Racket. It offers two
+independent ideas: a TAB-indented surface syntax provided by
+@hyperlink["https://github.com/h-shigeta/t3"]{t3-form}, and a
+vocabulary of concise macros and functions that reuse Racket's
+existing semantics.
+
+You can choose the syntax and vocabulary independently. The language
+does not implement a new compiler, runtime, static type system or
+evaluation rule. Programs still use Racket's modules, macro expansion,
+libraries and data types.
+
+Version 0.3.0 replaces the prototype's embedded reader with the
+independently distributed t3 package. Both language entry points read
+through this shared dependency, leaving the Moonlogic implementation
+responsible for language bindings rather than text parsing.
+#+end_src
+
+** scribblings/language-overview.scrbl
+#+begin_src scribble :tangle scribblings/language-overview.scrbl
+#lang scribble/manual
+@title[#:tag "modes"]{Three Language Modes}
+
+@section{Full Moonlogic}
+@defmodulelang[moonlogic]
+
+Use @tt{#lang moonlogic} to enable indentation syntax and all
+Moonlogic vocabulary. The language exports Racket's usual bindings,
+except that the numeric equality predicate @tt{=} is replaced by
+Moonlogic's infix arithmetic form.
+
+@verbatim|{
+#lang moonlogic
+var total = 2 + 3 * 4
+prn total
+}|
+
+The result is @tt{14}. To compare values use @tt{equal?} or the
+Moonlogic comparison form, such as @tt{(? x == y)}. For Racket's
+numeric equality, import it under a different name.
+
+@section{Syntax-only Moonlogic}
+
+Use @tt{#lang moonlogic/syntax-only} to enable t3 syntax but keep
+the ordinary bindings of @tt{#lang racket} unchanged:
+
+@verbatim|{
+#lang moonlogic/syntax-only
+define (square x)
+⇥* x x
+displayln (= (square 3) 9)
+}|
+
+The result is @tt{#t}. This language does not automatically provide
+Moonlogic's @tt{fn}, @tt{var}, or other additional vocabulary.
+
+@section{Vocabulary only}
+
+In an ordinary @tt{#lang racket} source file, write S-expressions
+and import @racketmodname[moonlogic/vocabulary]:
+
+@racketblock[
+(require moonlogic/vocabulary)
+(fn (square x) (infix= x * x))
+(var n = 2 + 3 * 4)
+(prn (square n))
+(= 3 3)
+]
+
+The import uses the name @tt{infix=} so the original Racket
+numeric equality @tt{=} remains available. Internally, @tt{var},
+@tt{f.} and @tt{!} accept the original infix syntax.
+
+For selective access to the original infix binding:
+
+@racketblock[
+(require (rename-in (only-in moonlogic/vocabulary/full =)
+                    [= ml:=]))
+(ml:= 10 + 20 * 3)
+]
+
+This evaluates to @tt{70}. Renaming avoids shadowing standard Racket
+bindings.
+#+end_src
+
+** scribblings/reference.scrbl
+#+begin_src scribble :tangle scribblings/reference.scrbl
+#lang scribble/manual
+@(require (for-label racket/base racket/contract
+                     moonlogic/vocabulary))
+
+@title[#:tag "reference"]{Module and API Reference}
+
+@defmodule[moonlogic/vocabulary]
+
+This is the collision-safe vocabulary for ordinary Racket modules.
+
+@defform[(fn (name . formals) body ...+)]{
+Defines a Racket function, equivalent to the function form of
+@racket[define].}
+
+@defform*[[(var name <- expr)
+           (var name = infix-expr ...+)
+           (var name1 name2 name ... <- producer)]]{
+Defines one variable from an expression, one from infix arithmetic,
+or several from a multiple-value expression.}
+
+@defform*[[(f. arg ... -> body ...+)
+           (f. arg ... = infix-expr ...+)]]{
+Produces a lambda with the supplied arguments and body.}
+
+@defform[(infix= term ...+)]{
+Expands an arithmetic expression into Racket's prefix arithmetic.
+The name is @tt{=} in the full Moonlogic language. See
+@secref["vocabulary"] for operators and precedence.}
+
+@defform[(? term ...+)]{
+Expands comparisons and logical expressions, or a supported quantifier
+form. See @secref["vocabulary"].}
+
+@defform[(|@| collection key ...+)]{
+Reads from collections, nesting the lookups for multiple keys.
+A bare key is quoted; an unquote key is evaluated.}
+
+@defform[(! target operation ...+)]{
+Rebinds a variable or updates a reference path by copying modified
+containers and rebinding its root variable.}
+
+@defform*[[(dict [key value] ...)
+           (dict #:mutable [key value] ...)]]{
+Produces an immutable or mutable hash, respectively.}
+
+@defform*[[(make-table [column ...] [value ...] ...)
+           (make-table #:mutable [column ...] [value ...] ...)]]{
+Produces a list of row hashes. Row widths must equal the column count.}
+
+@defproc[(pr [value any/c] ...) void?]{
+Displays successive values with no separators or trailing newline.}
+
+@defproc[(prn [value any/c] ...) void?]{
+Displays successive values and a trailing newline.}
+
+@section{Other entry points}
+
+@itemlist[
+ @item{@racketmodname[moonlogic] is the module language behind
+ @tt{#lang moonlogic}. Its infix macro is named @tt{=}.}
+ @item{@tt{#lang moonlogic/syntax-only} uses the t3 reader with standard
+ Racket bindings.}
+ @item{@tt{moonlogic/vocabulary/full} exports the original
+ vocabulary including @tt{=}; import it selectively if using regular
+ Racket.}
+ @item{@racketmodname[t3] exposes the independent Reader/Writer API.
+ Use its @tt{read-t3}, @tt{read-t3-syntax} and @tt{write-t3} directly
+ when working with data rather than evaluating a Moonlogic module.
+ The adapter under @tt{moonlogic/private/} is not a stable public API.}
+]
+#+end_src
+
+** scribblings/syntax.scrbl
+#+begin_src scribble :tangle scribblings/syntax.scrbl
+#lang scribble/manual
+@title[#:tag "syntax"]{t3-form Syntax}
+
+Both Moonlogic languages use the independent
+@hyperlink["https://github.com/h-shigeta/t3"]{t3 0.9.3 reader}.
+The
+@hyperlink["https://github.com/h-shigeta/t3/blob/main/t3-form-spec-v0.9.3.md"]{t3-form specification}
+is the reference for lexical and structural rules. This chapter is
+a short guide. The symbol @tt{⇥} in examples represents one TAB.
+
+@section{Normal lines and nesting}
+
+A normal nonempty line produces a list. Leading TABs specify its depth.
+Top-level lines have depth zero; a deeper line creates a child list.
+
+@verbatim|{
+foo a
+⇥bar b
+⇥baz c
+}|
+
+This represents @racket[(foo a (bar b) (baz c))]. Skipping indentation
+levels creates intermediate lists:
+
+@verbatim|{
+a
+⇥b
+⇥⇥⇥c
+}|
+
+This represents @racket[(a (b ((c))))].
+
+@section{Dot lines}
+
+A line beginning after its indentation with a dot and an ASCII space
+appends its datums directly to the parent, without creating a list.
+
+@verbatim|{
+foo a
+⇥bar b
+⇥. c
+⇥baz d
+}|
+
+This represents @racket[(foo a (bar b) c (baz d))].
+A dot line does not open a new context. A subsequent deeper line
+creates any missing parent; it does not reopen an earlier sibling.
+
+@section{Lexical and document rules}
+
+@itemlist[
+ @item{Use UTF-8 and actual TABs for indentation. LF and CRLF are accepted.}
+ @item{Space separates datums on active lines; TABs cannot separate tokens
+ outside of literals or comments.}
+ @item{Each datum must fit on one physical line. Inline parentheses,
+ strings, symbols, quoted data and single-line comments use Racket's
+ reader conventions.}
+ @item{Blank lines and line-comment-only lines do not affect nesting.}
+ @item{A document is an ordered forest of top-level nonempty lists,
+ allowing zero or more forms. Top-level atoms and empty lists are
+ not directly representable; a top-level dot line is invalid.}
+]
+
+Moonlogic adds no evaluation to the text-reading step. Its module reader
+passes syntax objects to the selected Racket module language. The
+structured E001--E006 diagnostics and portable source locations come
+from the t3 dependency. See the t3 manual for the exact reader contracts.
+#+end_src
+
+** scribblings/vocabulary.scrbl
+#+begin_src scribble :tangle scribblings/vocabulary.scrbl
+#lang scribble/manual
+@title[#:tag "vocabulary"]{The Vocabulary}
+
+Examples in S-expression notation can be used directly in ordinary
+Racket after importing @racketmodname[moonlogic/vocabulary].
+In a full Moonlogic file, write the same forms with t3 indentation,
+and use @tt{=} instead of @tt{infix=}.
+
+@section{Definitions and anonymous functions}
+
+@racketblock[
+(fn (add x y) (infix= x + y))
+(var n <- (add 2 3))
+(var total = 1 + 2 * 3)
+(var x y <- (values 10 20))
+(map (f. x = x * x) '(1 2 3))
+(map (f. x y -> (+ x y)) '(1 2) '(3 4))
+]
+
+@tt{fn} defines a Racket function, using Racket's usual function
+formals. @tt{var} defines a variable from one prefix expression
+(@tt{<-}), an infix arithmetic expression (@tt{=}), or a multiple-value
+producer. @tt{f.} produces a lambda with zero or more named arguments;
+@tt{->} accepts one or more body expressions and @tt{=} accepts an
+infix arithmetic body.
+
+@section{Arithmetic}
+
+@racketblock[
+(infix= 10 + 20 * 3)
+(infix= (10 + 2) * 3)
+(infix= 20 * 6 mod 4)
+(infix= 10 - 3 - 2)
+(infix= - 2 * 3)
+(infix= (% max 1 2 3))
+]
+
+The respective results are @tt{70}, @tt{36}, @tt{0}, @tt{5},
+@tt{-6} and @tt{3}. Multiplication, division and @tt{mod}
+bind more tightly than addition and subtraction. Operators at the
+same binary precedence associate left. Unary plus and minus and
+parenthesized groups are supported. The explicit @tt{%} form
+preserves a Racket application; a single Racket expression can also
+be used as an operand.
+
+@section{Conditions}
+
+@racketblock[
+(? 1 + 2 * 3 == 7 and 4 > 2)
+(? not 1 > 2)
+(? ∀ x ∈ '(2 4 6) (x mod 2 == 0))
+(? ∃ x ∈ '(1 3 4) (x > 3))
+(? for-all x in '(2 4 6) (x mod 2 == 0))
+(? for-some x in '(1 3 4) (x > 3))
+]
+
+Each example is true. Comparison operators are @tt{==}, @tt{!=},
+@tt{<}, @tt{<=}, @tt{>}, and @tt{>=}. Equality and inequality use
+Racket's @racket[equal?]; numerical comparisons use the corresponding
+Racket primitives. Logical operators are @tt{not}, @tt{and}, @tt{or},
+with @tt{and} binding more tightly than @tt{or}. The quantifier forms
+use @racket[andmap] and @racket[ormap] over lists.
+
+@section{Data and generic access}
+
+@racketblock[
+(var person <- (dict [name "Alice"] [score 10]))
+(|@| person name)
+(var key-name <- 'score)
+(|@| person ,key-name)
+(|@| '(10 20 30) 1)
+(var rows <- (make-table [id name] [1 "Alice"] [2 "Bob"]))
+(|@| rows 1 name)
+]
+
+@tt|{@}| applies @racket[list-ref], @racket[vector-ref],
+@racket[hash-ref], or a one-argument procedure depending on the
+target. Lists and vectors use zero-based indices. Multiple keys
+traverse nested data. Bare keys are literal, explicitly quoted keys
+are retained, and an unquoted key (such as @tt{,key-name}) is evaluated.
+
+@tt{dict} creates a hash from key/value pairs. @tt{make-table} creates
+a list of hashes with named columns and requires each row to have the
+same width as the column list. Both use immutable hashes by default;
+the option @racket[#:mutable] creates mutable hashes.
+
+@section{Updates}
+
+@racketblock[
+(var score = 10)
+(! score += 5)
+(var person <- (dict [score 10]))
+(! (|@| person score) += 5)
+(! (|@| person score) <- 20)
+]
+
+Update a variable or a nested reference whose root is a variable.
+The update operators @tt{=}, @tt{+=}, @tt{-=}, @tt{*=} and @tt{/=}
+consume infix arithmetic; @tt{<-}, @tt{←}, or a single value expression
+accept an ordinary value. The target root is rebound with Racket's
+@racket[set!]. Nested updates copy the modified path, even when an
+underlying hash or vector is mutable; they do not directly mutate aliased
+containers. Unchanged subobjects may still be shared. Procedures can
+be accessed but are not collection update targets.
+
+@section{Output}
+
+@racketblock[
+(pr "hello" ", " "world")
+(prn "hello" ", " "world")
+]
+
+Both display their arguments consecutively, using Racket's
+@racket[display]. The second adds a trailing newline. Both return
+the void value.
+#+end_src
+
+* 現行仕様書
+
+** moonlogic-spec-v0.3.0.md
+#+begin_src markdown :tangle moonlogic-spec-v0.3.0.md
+# Moonlogic 仕様書 v0.3.0
+
+,**基準日:** 2026-12-30  
+,**対象実装:** `moonlogic` v0.3.0（実験版）  
+,**参照する構文仕様:** t3-form v0.9.3  
+,**状態:** 2026-11-21版現行仕様を独立t3への移行・公開準備に合わせて更新した開発仕様。
+
+> 既存の語彙・利用方式を維持し、Readerを独立したt3パッケージへ移行する。Racket 8.16で実行検証済み。
+
+## 1. 概要・設計方針
+
+Moonlogicは、**t3-formによるS式のインデント記法**と、Racketの上に構築した**簡潔な語彙（マクロ・関数）**を組み合わせた、Racketベースの言語環境である。
+
+- スローガン：**Less typing, more coding**
+- Racketの評価・マクロ展開・モジュール機構を再利用する。
+- t3-formは意味論を持たない独立の構文形式として扱い、Moonlogic固有の語彙と分離する。
+- 追加語彙を使わず、t3-formだけを使用するモードも提供する。
+- 通常のRacketのソースから追加語彙だけを読み込めるようにする。
+- 初期公開の対象は`#lang`としての実行と基本語彙までとし、独自REPLやGUI編集機能は必須条件としない。
+
+Moonlogicは現段階では、独立したコンパイラや別個の型システムを備えた言語ではない。Racketへの構文・ライブラリ拡張として実装する。
+
+## 2. 言語指定と利用形態
+
+| 形式 | ソース構文 | 標準環境・利用可能な語彙 |
+|---|---|---|
+| `#lang moonlogic` | t3-form | Racketの基本的な語彙＋Moonlogic語彙。中置算術マクロ`=`を使用 |
+| `#lang moonlogic/syntax-only` | t3-form | 通常の`#lang racket`の語彙。Moonlogicの追加語彙は自動導入しない |
+| `#lang racket` と `(require moonlogic/vocabulary)` | RacketのS式 | Racketの通常の語彙＋Moonlogic語彙。ただし中置算術マクロは`infix=`という名前で提供 |
+
+### 2.1 `#lang moonlogic`
+
+```text
+#lang moonlogic
+
+fn (square x)
+	= x * x
+
+prn (square 5)
+```
+
+`t3-form`では行頭のインデントに**実際のTAB文字**を使う。上の例の`= x * x`は、以下のRacket形式に相当する。
+
+```racket
+(fn (square x)
+  (= x * x))
+
+(prn (square 5))
+```
+
+このモードの`=`はRacket標準の数値等値判定ではなく、Moonlogicの**算術式用マクロ**である。等値判定は`equal?`などを使うか、必要な述語を別名で導入する。
+
+### 2.2 `#lang moonlogic/syntax-only`
+
+```text
+#lang moonlogic/syntax-only
+
+define (square x)
+	* x x
+
+displayln (square 5)
+```
+
+入力をt3-formとして読む点は同じだが、`fn`、`var`、`f.`、`prn`等は自動的には提供されない。`=`はRacket本来の数値等値判定である。
+
+### 2.3 通常のRacketから語彙を使用
+
+```racket
+#lang racket
+(require moonlogic/vocabulary)
+
+(fn (square x)
+  (infix= x * x))
+
+(prn (square 5))
+```
+
+`#lang racket`が標準で`=`を提供するため、`moonlogic/vocabulary`はMoonlogicの中置算術マクロを**`infix=`**として公開する。既存の`=`は置き換えない。`var`や`f.`など、内部で中置マクロを使う語彙の動作はそのまま利用できる。
+
+元の識別子`=`を含む語彙一式を選択的に読み込む場合は、`moonlogic/vocabulary/full`を使える。
+
+```racket
+#lang racket
+(require (rename-in
+          (only-in moonlogic/vocabulary/full =)
+          [= ml:=]))
+
+(ml:= 10 + 20 * 3) ; => 70
+(= 10 10)         ; => #t（Racket標準）
+```
+
+## 3. t3-formの適用範囲
+
+Moonlogicの2つの`#lang`は、独立t3パッケージの共通Readerを使用する。**t3-formそのものの規範的な仕様は独立した「t3-form 仕様書 v0.9.3」に従う。** 本節は利用者向けの要約である。
+
+### 3.1 通常行と階層
+
+- 1通常行は、その行のdatum列を1つのリストに包む。
+- 行頭TABの数が深さを決定し、通常行は1段上の親リストへ追加される。
+- 同じ深さの通常行は兄弟となり、順序を保つ。
+- 深さを2段以上増やした場合、不足する中間リストを自動生成する。
+
+```text
+foo a
+	bar b
+	baz c
+```
+
+```scheme
+(foo a (bar b) (baz c))
+```
+
+```text
+a
+	b
+			c
+```
+
+```scheme
+(a (b ((c))))
+```
+
+### 3.2 ドット行
+
+- ドット行は行頭TABの後の`. `で始まり、1個以上のdatumを持つ。
+- ドット行自体はリストを生成せず、**同じ深さの通常行と同じ親リスト**へdatumを直接追加する。
+- 追加先となる親より1段深く記す。
+- ドット行は新しい親コンテキストを開かない。後から古い枝を遡って変更しない。
+- 自動生成された中間リストも、ドット行の追加先になる。
+
+```text
+foo a
+	bar b
+	. c
+	baz d
+	. e
+```
+
+```scheme
+(foo a (bar b) c (baz d) e)
+```
+
+以下のようにドット行の後に深くインデントした場合、必要な中間リストを新たに作る。
+
+```text
+foo
+	bar
+	. x
+		baz
+```
+
+```scheme
+(foo (bar) x ((baz)))
+```
+
+### 3.3 複数トップレベルフォーム
+
+```text
+define x 10
++ x 1
+```
+
+文書は、順序付けられた2個のフォーム`(define x 10)`、`(+ x 1)`を表す。Readerが外側に`begin`を自動追加することはない。空文書は0フォームとなる。
+
+### 3.4 字句規則・制約
+
+| 項目 | 現行仕様 |
+|---|---|
+| 文字コード | UTF-8 |
+| 改行 | LF・CRLFを受理 |
+| 行頭インデント | TABのみ。最初の有効通常行は深さ0 |
+| データ部 | RacketのS式Readerによるdatum列。行内の括弧・引用記法などを利用可能 |
+| TAB | 行頭インデント、文字列・引用シンボル・コメント内部では許可。通常のトークン間では禁止 |
+| 空行・`;`コメント行 | 構文木・編集コンテキストには影響しない |
+| 物理行をまたぐ文字列・括弧 | 初期仕様では非対応 |
+| トップレベルのatom・空リスト | 現行t3-formの表現対象外 |
+
+### 3.5 t3-form構文エラー
+
+| コード | 意味 |
+|---|---|
+| `E001` | 最初の有効通常行が深さ0ではない |
+| `E002` | 有効行の行頭インデントにTAB以外の空白が混在 |
+| `E003` | 不正なデータ構文、または空のドット行 |
+| `E004` | ドット行の親リストが存在しない（深さ0のドット行を含む） |
+| `E005` | 文字列・括弧などが同一物理行内で閉じられない |
+| `E006` | 行頭インデント以外の、字句内部ではない位置にTABが出現 |
+
+深さ0の`. a`によってトップレベルatomを作る案は**将来候補**であり、v0.9.3では`E004`となる。
+
+## 4. Moonlogic基本語彙
+
+現行の語彙実装はv0.2.0の語彙実装 `private/vocabulary-core.rkt` を変更せず維持する。
+
+### 4.1 語彙一覧
+
+| 語彙 | 形式・主な用途 |
+|---|---|
+| `fn` | `(fn (name args ...) body ...)`：関数定義 |
+| `var` | `(var name <- expr)` / `(var name = infix ...)` / 複数値定義 |
+| `f.` | `(f. args ... -> body ...)` / `(f. args ... = infix ...)`：無名関数 |
+| `=` | 算術式を中置記法で記述するマクロ |
+| `?` | 比較・論理式の中置記法、全称・存在条件 |
+| `@` | リスト、ベクタ、ハッシュ、手続きへの汎用参照 |
+| `!` | 変数・入れ子の要素の更新 |
+| `dict` | シンボル等をキーとするハッシュの生成 |
+| `make-table` | 列名を指定した行ハッシュのリストを生成 |
+| `pr` | 値を連続表示（改行なし） |
+| `prn` | 値を連続表示して改行 |
+
+以下の例は、**特に断りがなければ通常のS式による語彙の呼び出し例**である。`#lang moonlogic`では同じフォームをt3-formで記述する。
+
+### 4.2 定義：`fn`・`var`
+
+```racket
+(fn (add x y) (= x + y))
+(var n <- (add 2 3))
+(var total = 1 + 2 * 3)
+(var x y <- (values 10 20))
+```
+
+- `fn`はRacketの関数定義`define`相当。
+- `var name <- expr`は値を定義する。
+- `var name = ...`は中置算術式を評価して定義する。
+- `var x y ... <- expr`は複数値を`define-values`で受け取る（2変数以上）。
+
+### 4.3 無名関数：`f.`
+
+```racket
+(map (f. x = x * x) '(1 2 3))
+(map (f. x y = x + y) '(1 2) '(3 4))
+(f. x -> (displayln x) (+ x 1))
+```
+
+- `->`は1個以上の本体式を持つ`lambda`を作る。
+- `=`は中置算術式を本体とする`lambda`を作る。
+- 現行の添付語彙には`(f. args ... ? condition ...)`という形式は**実装されていない**。
+
+### 4.4 算術式：`=` / `infix=`
+
+```racket
+(= 10 + 20 * 3)       ; 70
+(= (10 + 2) * 3)      ; 36
+(= 20 * 6 mod 4)      ; 0
+(= 10 - 3 - 2)        ; 5
+(= - 2 * 3)           ; -6
+```
+
+- 演算子：`+`、`-`、`*`、`/`、`mod`。
+- 優先順位：`*`・`/`・`mod`が`+`・`-`より高い。同一優先順位は左結合。
+- 単項`+`・`-`に対応する。
+- 括弧でグループを作れる。
+- 単独のRacket式も使用可能。`(% procedure arg ...)`は関数呼び出しをそのまま利用するためのエスケープとして扱う。
+- `#lang racket`で`moonlogic/vocabulary`を利用する場合、同じ機能の公開名は`infix=`。
+
+### 4.5 条件式：`?`
+
+```racket
+(? 1 + 2 * 3 == 7 and 4 > 2)
+(? not 1 > 2)
+(? ∀ x ∈ '(2 4 6) (x mod 2 == 0))
+(? ∃ x ∈ '(1 3 4) (x > 3))
+```
+
+- 比較演算子：`==`、`!=`、`<`、`<=`、`>`、`>=`。
+- `==`・`!=`は`equal?`に基づく等価・非等価として展開する。
+- 論理結合：`and`、`or`、単項`not`。
+- `∀ ... ∈ ...`は`andmap`、`∃ ... ∈ ...`は`ormap`を使う。
+- 英語表記`for-all ... in ...`、`for-some ... in ...`も使用可能。
+- 比較演算子の両辺には、前述の算術式解析が適用される。
+
+### 4.6 コレクション参照：`@`
+
+```racket
+(var user <- (dict [name "Alice"] [score 10]))
+(@ user name)               ; "Alice"
+(var key-name <- 'score)
+(@ user ,key-name)          ; 10
+(@ '(10 20 30) 1)         ; 20
+```
+
+参照先の種類により、以下を呼び分ける。
+
+| 対象 | 参照処理 |
+|---|---|
+| リスト | `list-ref` |
+| ベクタ | `vector-ref` |
+| ハッシュ | `hash-ref` |
+| 手続き | キーを引数とした手続き呼び出し |
+
+キーは原則として**字句上の値を引用したリテラル**として扱う。`,key-name`（`unquote`記法）は変数による動的キー参照を意味する。`(@ data user score)`のような連続指定で入れ子参照が可能。
+
+### 4.7 更新：`!`
+
+```racket
+(var score = 10)
+(! score += 5)
+
+(var user <- (dict [score 10]))
+(! (@ user score) += 5)
+(! (@ user score) <- 20)
+```
+
+- 対象は変数名、または`(@ root key ...)`形式の参照。
+- 演算形式：`=`、`+=`、`-=`、`*=`、`/=`、`<-`、`←`、および単一の値式による更新。
+- 入れ子のリスト・ベクタ・ハッシュ更新は、変更後の構造を生成し、根本の変数へ`set!`する。
+- 更新時はcopy-on-write的に新しい構造を返し、元の可変コレクションへの別名参照を直接変更しない設計。
+- 代入演算子の`=`と、算術マクロ`=`は文脈によって役割が異なる。
+
+### 4.8 データ生成：`dict`・`make-table`
+
+```racket
+(dict [name "Alice"] [score 10])
+(dict #:mutable [score 3])
+
+(make-table [id name]
+            [1 "Alice"]
+            [2 "Bob"])
+```
+
+- `dict`はキーと値のペアからハッシュを作る。既定ではimmutable、`#:mutable`でmutable。
+- `make-table`は、列名をキーとする行ハッシュを格納した**リスト**を作る。既定では各行のハッシュがimmutableで、`#:mutable`ではmutableとなる。
+- 列数と値数が一致しない行ではエラーとなる。
+
+### 4.9 出力：`pr`・`prn`
+
+```racket
+(pr "hello" "," "world")
+(prn "hello" "," "world")
+```
+
+どちらも`display`で値を出力し、`prn`のみ最後に改行する。戻り値は`(void)`。
+
+### 4.10 現行語彙に含まれないもの
+
+- `const` の定数定義（検討候補）。
+- `:`を`define`の別名にする構文。
+- 日本語キーワードを専用に追加した構文。
+- `f.`に対する条件式形式`?`（既存の構想としては存在するが、提供ソースには未実装）。
+- 独自の型システム、実行時ランタイム、モジュール規則。
+
+## 5. Reader APIと実装構成
+
+### 5.1 Reader API
+
+独立したRacketパッケージ `t3` の公開APIを利用する。
+
+```racket
+(require t3)
+(read-t3 (open-input-string "foo\n\tbar 1"))
+;; => '((foo (bar 1)))
+(map syntax->datum
+     (read-t3-syntax (open-input-string "foo\n\tbar 1")
+                     #:source 'sample.t3))
+;; => '((foo (bar 1)))
+```
+
+Racketモジュールとして解釈する場合は `syntax/module-reader` に
+Syntax Objectの列を渡す。旧版の内部API名は互換アダプター
+`private/t3-reader.rkt` に保持する（外部向け安定APIではない）。
+
+- `read-t3-forms`／`read-t3`：t3の `read-t3` に委譲。
+- `read-t3-syntax-forms`：t3の `read-t3-syntax` に委譲し `#:source` を渡す。
+- 診断の判別にはt3の `exn:fail:t3?` と `exn:fail:t3-code` を用いる。旧版の
+  エラーメッセージ文字列に依存しない。
+
+### 5.2 モジュール構成（v0.3.0）
+
+```text
+moonlogic/
+├── moonlogic.org
+├── info.rkt
+├── main.rkt
+├── lang/reader.rkt
+├── syntax-only/lang/reader.rkt
+├── vocabulary.rkt
+├── vocabulary/full.rkt
+├── private/
+│   ├── t3-reader.rkt          # t3への互換アダプター
+│   └── vocabulary-core.rkt
+├── examples/
+├── tests/
+├── scribblings/
+├── moonlogic-spec-v0.3.0.md
+├── README.md
+├── README.ja.md
+├── CHANGELOG.md
+├── VALIDATION.md
+└── LICENSE
+```
+
+- `lang/reader.rkt`：`#lang moonlogic` の読み込み。
+- `syntax-only/lang/reader.rkt`：`#lang moonlogic/syntax-only` の読み込み。
+- `main.rkt`：Racket標準語彙とMoonlogic語彙の組み合わせを公開（標準 `=` を除き中置 `=` を公開）。
+- `vocabulary.rkt`：通常のRacket向けに `infix=` を公開。
+- `vocabulary/full.rkt`：元の `=` 名を含む完全な語彙を公開。
+- `private/vocabulary-core.rkt`：v0.2.0の語彙実装を維持。
+- `private/t3-reader.rkt`：独立t3を利用する薄い互換アダプター。Readerを重複実装しない。
+- `moonlogic.org`：実装、テスト、例、メタデータ、README、Scribbleおよび本仕様書の原本。
+
+### 5.3 パッケージ情報
+
+- `collection`: `"moonlogic"`
+- 公開リリース: v0.3.0。Racket package metadata の `version`: `"0.3"`（Racketの版番号形式に合わせる）
+- 実行時依存：`base`、`t3`（0.9.3以上）
+- ビルド・テスト依存：`rackunit-lib`、`scribble-lib`、`racket-doc`
+- Scribble：`scribblings/moonlogic.scrbl`（複数ページ）
+- ライセンス：MIT
+
+## 6. インストール・利用・検証
+
+パッケージカタログ登録前はGitHubから次の順でインストールする。
+
+```sh
+raco pkg install --auto https://github.com/h-shigeta/t3.git
+raco pkg install --auto https://github.com/h-shigeta/moonlogic.git
+```
+
+t3がインストール済みなら1行目は不要である。moonlogicのローカルチェックアウトからは
+2行目の代わりに `raco pkg install --auto --name moonlogic --copy .` を実行できる。
+
+検証とドキュメント参照：
+
+```sh
+raco test -p moonlogic
+raco docs moonlogic
+```
+
+開発上の変更は `moonlogic.org` を編集し、次のコマンドで生成する。
+生成ファイルは配布物にも含める。
+
+```sh
+emacs --batch -Q --eval "(require 'org)" --eval "(require 'ob-tangle)" --eval '(org-babel-tangle-file "moonlogic.org")'
+```
+
+実行結果は [VALIDATION.md](VALIDATION.md) を参照。
+
+## 7. 公開範囲と今後の課題
+
+### 7.1 今回の公開対象
+
+- 2つの `#lang` と独立して利用できる語彙モジュール。
+- 独立t3 0.9.3以降の互換Readerによるt3-form入力。
+- 既存語彙（v0.2.0から意味論を変更しない）、テスト、実行例。
+- 英語・日本語README、英語Scribbleマニュアル、MITライセンス。
+
+### 7.2 制約
+
+- t3-formはリスト構造の表面記法であり、字面の完全な往復性は保証しない。
+- トップレベルのatom、空リスト、複数物理行のdatum等はt3 0.9.3では対象外。
+- `#lang` の行はRacketの言語指定であり、t3文書中のdatumではない。
+- `const`、日本語構文や `:` の別名、`f.` の条件式形式は未実装。
+
+### 7.3 将来の構想（未実装・非規範）
+
+- 追加語彙や用途別ライブラリ。定数定義 `const` は検討候補。
+- Moonlogic専用REPL、Expeditorによる構造編集、DrRacket編集支援。
+- t3-formの新しい表記は独立したt3側で仕様化する。
+
+## 8. 仕様と実装の位置づけ
+
+| 区分 | 状況 |
+|---|---|
+| t3-form v0.9.3構文仕様 | 独立仕様。moonlogicから参照 |
+| Moonlogic基本語彙と3利用方式 | 実装済み、Racket 8.16で検証 |
+| 旧Readerの重複実装 | 削除し独立t3へ委譲 |
+| Scribble・README・仕様書 | Org原本から生成 |
+| ライセンス | MIT |
+| Racket公式パッケージカタログ | 別途登録予定 |
+| 専用REPL等 | 将来構想 |
+
+## 9. 参照資料
+
+1. [t3-form 仕様書 v0.9.3](https://github.com/h-shigeta/t3/blob/main/t3-form-spec-v0.9.3.md)。
+2. Moonlogic v0.2.0（2026-11-15試作版、2026-11-21文書化版）。
+3. 本リポジトリの `moonlogic.org`、`CHANGELOG.md`、`VALIDATION.md`。
+
+,*本書はv0.3.0の実装を基準とする開発仕様であり、安定版を宣言するものではない。*
+#+end_src
